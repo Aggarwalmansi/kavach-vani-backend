@@ -6,3 +6,5 @@ transformers
 torch
 numpy
 pypdf
+groq
+python-dotenv

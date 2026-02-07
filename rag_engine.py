@@ -17,24 +17,16 @@ QUERY_TEMPLATES = {
     "General legal reasoning": "summary of the legal reasoning in the case"
 }
 
-
-def resolve_intent(user_query: str) -> str:
-    q = user_query.lower()
-    for key, intent in INTENT_MAP.items():
-        if key in q:
-            return intent
-    return "General legal reasoning"
-
-
-# =========================
-# Load retrieval assets
-# =========================
-
 import faiss
 import pickle
 import numpy as np
 import os
 from sentence_transformers import SentenceTransformer
+from groq import Groq
+from dotenv import load_dotenv
+
+# Load environment variables
+load_dotenv()
 
 # Get absolute path of the directory containing this script
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -43,125 +35,157 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 def get_asset_path(filename):
     return os.path.join(BASE_DIR, filename)
 
-embedding_model = SentenceTransformer("all-MiniLM-L6-v2")
+class RagEngine:
+    _instance = None
 
-index = faiss.read_index(get_asset_path("faiss_index.bin"))
+    def __init__(self):
+        self.embedding_model = None
+        self.index = None
+        self.chunks = None
+        self.chunk_metadata = None
+        self.embeddings = None
+        self.groq_client = None
+        self.initialized = False
 
-with open(get_asset_path("chunks.pkl"), "rb") as f:
-    chunks = pickle.load(f)
+    @classmethod
+    def get_instance(cls):
+        if cls._instance is None:
+            cls._instance = cls()
+        return cls._instance
 
-with open(get_asset_path("chunk_metadata.pkl"), "rb") as f:
-    chunk_metadata = pickle.load(f)
+    def initialize(self):
+        if self.initialized:
+            return
 
-# 🔑 IMPORTANT: embeddings must be stored
-with open(get_asset_path("embeddings.pkl"), "rb") as f:
-    embeddings = pickle.load(f)
+        print("Loading embedding model...")
+        self.embedding_model = SentenceTransformer("all-MiniLM-L6-v2")
 
+        print("Loading FAISS index...")
+        self.index = faiss.read_index(get_asset_path("faiss_index.bin"))
 
-def retrieve_context(query, case_file=None, k=5):
-    query_embedding = embedding_model.encode([query], convert_to_numpy=True)
+        print("Loading chunks...")
+        with open(get_asset_path("chunks.pkl"), "rb") as f:
+            self.chunks = pickle.load(f)
 
-    if case_file:
-        valid_indices = [
-            i for i, m in enumerate(chunk_metadata)
-            if m["file"] == case_file
-        ]
+        with open(get_asset_path("chunk_metadata.pkl"), "rb") as f:
+            self.chunk_metadata = pickle.load(f)
 
-        if not valid_indices:
-            return [], []
+        print("Loading embeddings...")
+        with open(get_asset_path("embeddings.pkl"), "rb") as f:
+            self.embeddings = pickle.load(f)
 
-        sub_embeddings = embeddings[valid_indices]
+        print("Initializing Groq Client...")
+        api_key = os.getenv("GROQ_API_KEY")
+        if not api_key:
+            raise ValueError("GROQ_API_KEY not found in environment variables")
+        self.groq_client = Groq(api_key=api_key)
+        
+        self.initialized = True
 
-        sub_index = faiss.IndexFlatL2(sub_embeddings.shape[1])
-        sub_index.add(sub_embeddings)
+    def resolve_intent(self, user_query: str) -> str:
+        q = user_query.lower()
+        for key, intent in INTENT_MAP.items():
+            if key in q:
+                return intent
+        return "General legal reasoning"
 
-        _, I = sub_index.search(query_embedding, k)
-        indices = [valid_indices[i] for i in I[0]]
-    else:
-        _, I = index.search(query_embedding, k)
-        indices = I[0]
+    def retrieve_context(self, query, case_file=None, k=5):
+        self.initialize()
+        query_embedding = self.embedding_model.encode([query], convert_to_numpy=True)
 
-    return (
-        [chunks[i] for i in indices],
-        [chunk_metadata[i] for i in indices]
-    )
+        if case_file:
+            valid_indices = [
+                i for i, m in enumerate(self.chunk_metadata)
+                if m["file"] == case_file
+            ]
 
+            if not valid_indices:
+                return [], []
 
-# =========================
-# Prompt
-# =========================
+            sub_embeddings = self.embeddings[valid_indices]
 
-def build_prompt(query, retrieved_chunks):
-    context = "\n\n".join(retrieved_chunks)
+            sub_index = faiss.IndexFlatL2(sub_embeddings.shape[1])
+            sub_index.add(sub_embeddings)
 
-    return f"""
-You are a legal research assistant.
+            _, I = sub_index.search(query_embedding, k)
+            indices = [valid_indices[i] for i in I[0]]
+        else:
+            _, I = self.index.search(query_embedding, k)
+            indices = I[0]
 
-Answer ONLY using the context below.
-If the answer is not present, say "Not found in provided context."
+        return (
+            [self.chunks[i] for i in indices],
+            [self.chunk_metadata[i] for i in indices]
+        )
 
+    def build_prompt(self, query, retrieved_chunks):
+        context = "\n\n".join(retrieved_chunks)
+        # Return a structured content string, but generation method will handle system/user role
+        return f"""
 Context:
 {context}
 
 Question:
 {query}
-
-Answer:
 """
 
-
-# =========================
-# Generation (SAFE MODE)
-# =========================
-
-from transformers import AutoTokenizer, AutoModelForCausalLM
-import torch
-
-MODEL_NAME = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
-
-tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
-model = AutoModelForCausalLM.from_pretrained(
-    MODEL_NAME,
-    torch_dtype=torch.float32  # ✅ CPU safe
-)
-
-tokenizer.pad_token = tokenizer.eos_token
-
-
-def generate_answer(prompt):
-    inputs = tokenizer(prompt, return_tensors="pt", truncation=True)
-
-    with torch.no_grad():
-        output = model.generate(
-            **inputs,
-            max_new_tokens=150
+    def generate_answer(self, prompt):
+        self.initialize()
+        
+        # System instruction for strict context adherence
+        system_instruction = (
+            "You are a legal research assistant. "
+            "Answer ONLY using the provided context. "
+            "If the answer is not present in the context, say 'Not found in provided context.' "
+            "Do not use outside knowledge."
         )
 
-    decoded = tokenizer.decode(output[0], skip_special_tokens=True)
+        try:
+            chat_completion = self.groq_client.chat.completions.create(
+                messages=[
+                    {
+                        "role": "system",
+                        "content": system_instruction
+                    },
+                    {
+                        "role": "user",
+                        "content": prompt,
+                    }
+                ],
+                model="llama-3.3-70b-versatile",
+                temperature=0.0, # Deterministic
+                max_tokens=300,
+                timeout=10.0 # 10s timeout
+            )
+            return chat_completion.choices[0].message.content.strip()
+        except Exception as e:
+            print(f"Groq API Error: {e}")
+            if "401" in str(e):
+                return "Error: Invalid API Key. Please check your GROQ_API_KEY."
+            if "404" in str(e) or "model" in str(e).lower():
+                 return "Error: Model not found or decommissioned. Check model name."
+            return "Error generating answer. Please try again later."
 
-    # 🔑 Strip prompt
-    return decoded.split("Answer:")[-1].strip()
+    def handle_user_query(self, user_query, case_file=None):
+        self.initialize()
+        intent = self.resolve_intent(user_query)
+        structured_query = QUERY_TEMPLATES[intent]
 
+        retrieved_chunks, retrieved_sources = self.retrieve_context(
+            structured_query,
+            case_file
+        )
 
-# =========================
-# Orchestrator
-# =========================
+        prompt = self.build_prompt(structured_query, retrieved_chunks)
+        answer = self.generate_answer(prompt)
 
+        return {
+            "interpreted_intent": intent,
+            "answer": answer,
+            "evidence": retrieved_sources
+        }
+
+# Global entry point for backward compatibility / easy import
 def handle_user_query(user_query, case_file=None):
-    intent = resolve_intent(user_query)
-    structured_query = QUERY_TEMPLATES[intent]
-
-    retrieved_chunks, retrieved_sources = retrieve_context(
-        structured_query,
-        case_file
-    )
-
-    prompt = build_prompt(structured_query, retrieved_chunks)
-
-    answer = generate_answer(prompt)
-
-    return {
-        "interpreted_intent": intent,
-        "answer": answer,
-        "evidence": retrieved_sources
-    }
+    engine = RagEngine.get_instance()
+    return engine.handle_user_query(user_query, case_file)
